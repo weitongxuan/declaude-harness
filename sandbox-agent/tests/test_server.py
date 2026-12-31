@@ -98,16 +98,19 @@ LIST = "print(json.dumps({'type': 'result', 'cwd': os.getcwd(), 'seen': sorted(o
 def test_task_sends_and_returns_files(start, tmp_path):
     body = (
         "print(json.dumps({'type': 'a', 'x': 'y' * 200_000}))\n"
-        "open('src/out.txt', 'w').write(open('src/in.txt').read() + '！')\n" + LIST
+        "open('src/out.txt', 'w').write(open('src/in.txt').read() + '！')\n"
+        "open('edit.txt', 'w').write('新')\nos.remove('gone.txt')\n"
+        "os.makedirs('src/node_modules/a')\nopen('src/node_modules/a/x.js', 'w').close()\n"
+        "os.symlink('/etc/hosts', 'link')\n" + LIST
     )
     r = start(body).post("/task", json={
-        "prompt": "做事", "files": {"src/in.txt": b64("你好")},
-        "outputs": ["src/out.txt", "missing.txt", "call.json"],
+        "prompt": "做事",
+        "files": {"./src/in.txt": b64("你好"), "edit.txt": b64("舊"), "gone.txt": b64("x")},
     })
     a, result, end = events(r)
-    assert a["type"] == "a" and result["seen"] == ["call.json", "src"]
+    assert a["type"] == "a" and result["seen"] == ["call.json", "edit.txt", "link", "src"]
     assert end["code"] == 0 and end["error"] == ""
-    assert set(end["files"]) == {"src/out.txt", "call.json"}
+    assert set(end["files"]) == {"src/out.txt", "edit.txt", "call.json"}  # 沒改過的不傳回
     assert base64.b64decode(end["files"]["src/out.txt"]).decode() == "你好！"
     call = json.loads(base64.b64decode(end["files"]["call.json"]))
     assert call["stdin"] == "做事" and "stream-json" in call["args"]
@@ -132,7 +135,8 @@ def test_tasks_do_not_see_each_other(start):
 def test_task_reports_failure(start):
     r = start("print('partial', end=''); sys.exit('boom')").post("/task", json={"prompt": "x"})
     end = json.loads(r.text.splitlines()[-1])
-    assert end == {"type": "exit", "code": 1, "error": "boom", "files": {}}
+    assert set(end.pop("files")) == {"call.json"}
+    assert end == {"type": "exit", "code": 1, "error": "boom"}
 
 
 def test_task_timeout(start):
@@ -142,7 +146,6 @@ def test_task_timeout(start):
 
 @pytest.mark.parametrize("payload", [
     {"files": {"../x": ""}}, {"files": {"/etc/x": ""}}, {"files": {"a": "不是 base64"}},
-    {"outputs": ["../../etc/passwd"]},
 ])
 def test_task_rejects_bad_files(start, payload):
     assert start(LIST).post("/task", json={"prompt": "x", **payload}).status_code == 422

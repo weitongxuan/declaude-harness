@@ -82,16 +82,15 @@ curl localhost:8787/prompt -H 'content-type: application/json' -d '{"prompt": "�
 
 ### `POST /task`
 
-連同檔案一起送出，做完把成果檔傳回。每次都在全新的資料夾執行，結束就刪除，所以可以同時送多個。harness 用的是這個。
+連同檔案一起送出，做完把 agent 新增或改過的檔案全部傳回。每次都在全新的資料夾執行，結束就刪除，所以可以同時送多個。harness 用的是這個。
 
 除了 `prompt`、`json_schema`、`system_prompt`、`model`，還有：
 
 | 欄位 | 說明 |
 |---|---|
 | `files` | agent 看得到的檔案：`{"相對路徑": "base64 內容"}` |
-| `outputs` | 做完後要傳回的檔案路徑 |
 
-回應是即時的 claude 事件，每行一個 JSON。最後一行是 `{"type": "exit", "code": 0, "error": "", "files": {...}}`，`files` 的格式和請求相同。呼叫端斷線時會中止 agent。
+回應是即時的 claude 事件，每行一個 JSON。最後一行是 `{"type": "exit", "code": 0, "error": "", "files": {...}}`，`files` 的格式和請求相同。其中不含 `node_modules`、`__pycache__`、`.git` 等執行過程的副產品，也不含 symlink；刪掉的檔案不會回報。呼叫端斷線時會中止 agent。
 
 ### `GET /health`
 

@@ -2,22 +2,28 @@ import argparse
 import sys
 import threading
 import time
-from collections.abc import Container
+from collections.abc import Callable, Container
 from pathlib import Path
 
 from .claude import ClaudeCLI, ClaudeError
-from .core import Decision, Harness, Outcome
+from .core import Decision, Events, Harness, Outcome
+from .evaluator import ClaudeEvaluator
 from .executor import BlankExecutor, ClaudeExecutor, SandboxExecutor
-from .models import Plan, Task, TaskResult
+from .models import Evaluation, Plan, Review, Task, TaskResult
 from .planner import ClaudePlanner, OfflinePlanner
 from .remote import RemoteClaude, normalize_url
-from .taskfiles import RESULT_DIR, PlanFolderError, read_finished, read_plan
+from .reviewer import ClaudeReviewer
+from .taskfiles import (
+    RESULT_DIR, SUMMARY, PlanFolderError, previous_folders, read_finished, read_plan,
+    review_passed,
+)
 
 
 class Console:
     """終端機輸出：plan 審核、任務結果，以及進行中的即時進度。"""
 
-    def __init__(self) -> None:
+    def __init__(self, auto_approve: bool = False) -> None:
+        self.auto_approve = auto_approve  # 整體評估後的新 plan 不用詢問
         self._lock = threading.Lock()
         self._started: float | None = None
         self._tasks: dict[int, float] = {}  # 進行中的任務 → 開始時間
@@ -43,6 +49,49 @@ class Console:
         with self._lock:
             self._tasks.pop(task.id, None)
             self._line(f"{'✓' if result.ok else '✗'} {task.id:02d} {result.output}")
+            if extra := [file for file in result.delivered if result.ok and file != task.file]:
+                self._line(f"  另外寫入：{'、'.join(extra)}")
+            if result.skipped:
+                self._line(f"  有 {len(result.skipped)} 個檔案沒有寫入，原因見結果檔")
+
+    def start_review(self) -> None:
+        with self._lock:
+            self._line("\n驗收中…")
+
+    def finish_review(self, plan: Plan, review: Review) -> None:
+        with self._lock:
+            if not review.unmet:
+                self._line("✓ 驗收通過")
+                return
+            self._line("✗ 還有項目未完成：")
+            for id, checks in sorted(review.unmet.items()):
+                for check in checks:
+                    self._line(plan.restore(f"  {id:02d} {check.condition}：{check.reason}"))
+
+    def events(self) -> Events:
+        return Events(
+            self.start_task, self.task_progress, self.finish_task,
+            self.start_review, self.finish_review,
+            self.finish_plan, self.start_evaluation, self.finish_evaluation,
+        )
+
+    def finish_plan(self, outcome: Outcome) -> None:
+        self.stop()
+        report(outcome)
+
+    def start_evaluation(self) -> None:
+        print("\n整體評估中…", flush=True)
+
+    def finish_evaluation(self, evaluation: Evaluation) -> None:
+        self.stop()
+        print(f"\n整體評估：{evaluation.assessment}")
+        if not evaluation.improvements:
+            print("不需要改進，結束。")
+            return
+        print("\n要改進：")
+        for item in evaluation.improvements:
+            print(f"- {item}")
+        print("\n規劃下一輪…", flush=True)
 
     def stop(self) -> None:
         with self._lock:
@@ -112,6 +161,9 @@ class Console:
             for question in plan.open_questions:
                 print(f"- {question}")
         print(f"\n完整內容：{folder / 'index.md'}")
+        if self.auto_approve and previous_folders(folder):
+            print("\n自動核准，開始執行")
+            return Decision("approve")
         while True:
             try:
                 answer = input("\n[y] 核准  [n] 取消  或直接輸入修改意見 > ").strip()
@@ -128,22 +180,7 @@ class Console:
 
 def run_once(harness: Harness, console: Console, instruction: str) -> bool:
     print("規劃中…", flush=True)
-    try:
-        outcome = harness.run(
-            instruction, console.review,
-            console.start_task, console.task_progress, console.finish_task,
-        )
-    except ClaudeError as e:
-        console.stop()
-        print(f"規劃失敗：{e}", file=sys.stderr)
-        return False
-    finally:
-        console.stop()
-    if outcome.status == "cancelled":
-        print(f"已取消，沒有執行任何任務。Plan 留在 {outcome.folder}")
-        print("之後要執行它，用 --run 加上這個路徑")
-        return True
-    return report(outcome)
+    return finish(console, lambda: harness.run(instruction, console.review, console.events()))
 
 
 def run_folder(harness: Harness, console: Console, plan: Plan, folder: Path) -> bool:
@@ -151,19 +188,31 @@ def run_folder(harness: Harness, console: Console, plan: Plan, folder: Path) -> 
     finished = read_finished(plan, folder, harness.cwd)
     console.show_tasks(plan, finished)
     print(f"\n專案資料夾：{harness.cwd}", flush=True)
-    if len(finished) == len(plan.tasks):
+    accepted = harness.reviewer is None or review_passed(folder)
+    if len(finished) == len(plan.tasks) and accepted and not harness.needs_evaluation(folder):
         print(f"\n所有任務都已完成。要重做某個任務，先刪掉它在 {folder / RESULT_DIR} 的結果檔")
         return True
+    return finish(
+        console, lambda: harness.resume(plan, folder, console.review, console.events())
+    )
+
+
+def finish(console: Console, run: Callable[[], Outcome]) -> bool:
     try:
-        outcome = harness.execute(
-            plan, folder, console.start_task, console.task_progress, console.finish_task
-        )
+        outcome = run()
+    except (ClaudeError, PlanFolderError) as e:
+        console.stop()
+        print(f"規劃或整體評估失敗：{e}", file=sys.stderr)
+        return False
     finally:
         console.stop()
-    return report(outcome)
+    if outcome.status == "cancelled":
+        print(f"已取消，沒有執行這份 plan。它留在 {outcome.folder}")
+        print("之後要執行它，用 --run 加上這個路徑")
+    return outcome.status != "failed"
 
 
-def report(outcome: Outcome) -> bool:
+def report(outcome: Outcome) -> None:
     if skipped := [t for t in outcome.plan.tasks if t.id not in outcome.results]:
         print(f"\n已停止，還沒執行：{'、'.join(f'{t.id:02d}' for t in skipped)}")
     if outcome.plan.placeholders:
@@ -174,7 +223,7 @@ def report(outcome: Outcome) -> bool:
     for warning in outcome.warnings:
         print(f"請檢查：{warning}")
     print(f"\n結果：{outcome.folder / RESULT_DIR}")
-    return outcome.status == "completed"
+    print(f"token 用量：{outcome.folder / RESULT_DIR / SUMMARY}")
 
 
 def main() -> int:
@@ -195,11 +244,28 @@ def main() -> int:
         help="在本機執行任務時的權限；預設 bypassPermissions 不做任何檢查。不能和 -a 一起用",
     )
     parser.add_argument("--no-mcp", action="store_true", help="規劃時不要載入你的 MCP 工具")
+    parser.add_argument("--no-review", action="store_true", help="全部收回後不要由主 claude 驗收")
+    parser.add_argument(
+        "--max-rounds", type=int, default=5, metavar="N",
+        help="最多驗收幾次；沒通過的任務會補做後再驗收。預設 5，0 是不限次數",
+    )
+    parser.add_argument(
+        "--loop", type=int, default=1, metavar="N",
+        help="全部驗收通過後，做整體評估並規劃、執行下一輪，最多 N 次。預設 1，0 是關閉",
+    )
+    parser.add_argument(
+        "--auto-approve", action="store_true",
+        help="整體評估後的新 plan 直接執行，不再詢問；第一份 plan 仍然要核准",
+    )
     parser.add_argument("--model", help="預設沿用 Claude Code 的設定")
     parser.add_argument("--max-budget-usd", type=float, help="傳給每次 claude -p 的花費上限，不是整個流程的上限")
     parser.add_argument("--plans-dir", type=Path, default=Path("plans"))
     args = parser.parse_args()
 
+    if args.max_rounds < 0:
+        parser.error("--max-rounds 不能是負數")
+    if args.loop < 0:
+        parser.error("--loop 不能是負數")
     folder = args.run and args.run.resolve()
     if folder:
         if args.instruction or args.cwd or args.offline:
@@ -224,7 +290,7 @@ def main() -> int:
     if urls and (args.permission_mode or args.offline):
         parser.error("--agent-url 不能和 --permission-mode 或 --offline 一起用")
 
-    console = Console()
+    console = Console(args.auto_approve)
     claude = ClaudeCLI(cwd, args.model, args.max_budget_usd)
     planner = OfflinePlanner() if args.offline else ClaudePlanner(
         claude, console.progress, not args.no_mcp
@@ -239,11 +305,17 @@ def main() -> int:
         except ClaudeError as e:
             print(e, file=sys.stderr)
             return 1
-        executors = [SandboxExecutor(agent, cwd) for agent in agents]
+        executors = [SandboxExecutor(agent) for agent in agents]
     else:
         mode = args.permission_mode or "bypassPermissions"
         executors = [ClaudeExecutor(claude, cwd, ("--permission-mode", mode))]
-    harness = Harness(planner, executors, cwd, args.plans_dir.resolve())
+    reviewer = None
+    if not (args.offline or args.no_review):
+        reviewer = ClaudeReviewer(claude, console.progress)
+    harness = Harness(
+        planner, executors, cwd, args.plans_dir.resolve(), reviewer, args.max_rounds,
+        None if args.offline else ClaudeEvaluator(claude, console.progress), args.loop,
+    )
     try:
         if folder:
             return 0 if run_folder(harness, console, plan, folder) else 1

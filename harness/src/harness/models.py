@@ -3,24 +3,28 @@
 import re
 from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel
+from pydantic import AfterValidator, BaseModel
 
 PLACEHOLDER = re.compile(r"\[[A-Z]+_\d+\]")
 UNSAFE_VALUE = re.compile(r"[\"'`\\<>&\r\n]")  # 換回時可能破壞 HTML、JSON 或程式字串
 
 
+# 同一個檔案只有一種寫法，./a.py 和 a.py 才不會被當成兩個
+FilePath = Annotated[str, AfterValidator(lambda path: str(PurePosixPath(path)))]
+
+
 class Task(BaseModel):
-    """一個任務只動一個檔案。"""
+    """一個任務指定一個檔案；agent 需要時可以多交幾個。"""
 
     id: int
     title: str
-    file: str
+    file: FilePath
     action: Literal["create", "modify"]
     summary: str
     depends_on: list[int]
-    reads: list[str]
+    reads: list[FilePath]
     background: str
     instructions: str
     connections: str
@@ -48,15 +52,19 @@ class Plan(BaseModel):
     tasks: list[Task]
     open_questions: list[str]
 
-    def inputs(self, task: Task) -> list[str]:
-        """這個任務要用到的檔案：要修改的檔案、指定的現有檔案，以及所有前置任務的成果。"""
+    def ancestors(self, task: Task) -> list[Task]:
+        """直接和間接的前置任務。"""
         by_id = {t.id: t for t in self.tasks}
-        needed, queue = {task.id}, list(task.depends_on)
+        needed, queue = set(), list(task.depends_on)
         while queue:
             if (id := queue.pop()) not in needed:
                 needed.add(id)
                 queue += by_id[id].depends_on
-        done = [by_id[id].file for id in sorted(needed - {task.id})]
+        return [by_id[id] for id in sorted(needed)]
+
+    def inputs(self, task: Task) -> list[str]:
+        """這個任務要用到的檔案：要修改的檔案、指定的現有檔案，以及所有前置任務的成果。"""
+        done = [t.file for t in self.ancestors(task)]
         own = [task.file] if task.action == "modify" else []
         return list(dict.fromkeys(own + done + [f for f in task.reads if f != task.file]))
 
@@ -146,6 +154,15 @@ class Plan(BaseModel):
         values = {p.code: p.value for p in self.placeholders}
         return PLACEHOLDER.sub(lambda m: values.get(m[0], m[0]), text)
 
+    def conceal(self, text: str) -> str:
+        """restore 的反向：把會透露用途的字換成代號。檔名是真的，保持不變。"""
+        codes = {p.value: p.code for p in self.placeholders}
+        files = [f for t in self.tasks for f in (t.file, *t.reads)]
+        words = sorted({*codes, *files}, key=len, reverse=True)
+        if not codes:
+            return text
+        return re.sub("|".join(map(re.escape, words)), lambda m: codes.get(m[0], m[0]), text)
+
     def waves(self) -> list[list[Task]]:
         """依相依性分批；同一批的任務彼此獨立。"""
         level: dict[int, int] = {}
@@ -196,8 +213,61 @@ class Report(BaseModel):
 
     ok: bool
     output: str
+    files: list[str]
 
 
-class TaskResult(Report):
-    content: bytes | None = None  # agent 做出來的檔案；沒有收到就是 None
+class TaskResult(BaseModel):
+    ok: bool
+    output: str
+    files: dict[str, bytes] = {}  # agent 交回的檔案：路徑 → 內容
+    skipped: dict[str, str] = {}  # 沒有寫進專案的檔案：路徑 → 原因
+    crashed: bool = False  # agent 沒有正常結束，例如連不上；重派也沒有用
     usage: Usage | None = None  # 不知道就是 None，例如 agent 中途被中止
+
+    @property
+    def delivered(self) -> list[str]:
+        return [path for path in self.files if path not in self.skipped]
+
+
+class Check(BaseModel):
+    condition: str
+    met: bool
+    reason: str
+
+
+class TaskReview(BaseModel):
+    id: int
+    checks: list[Check]
+
+    @property
+    def unmet(self) -> list[Check]:
+        return [check for check in self.checks if not check.met]
+
+
+class Review(BaseModel):
+    """主 claude 的驗收結果。"""
+
+    tasks: list[TaskReview]
+    notes: list[str]
+
+    @property
+    def unmet(self) -> dict[int, list[Check]]:
+        return {task.id: task.unmet for task in self.tasks if task.unmet}
+
+    def problems(self, results: dict[int, TaskResult]) -> list[str]:
+        found = []
+        if sorted(t.id for t in self.tasks) != sorted(results):
+            found.append(f"Review exactly these tasks, once each: {sorted(results)}.")
+        for task in self.tasks:
+            if not task.checks:
+                found.append(f"Task {task.id} has no checks.")
+            elif task.id in results and not results[task.id].ok and not task.unmet:
+                found.append(f"Task {task.id} failed, so it needs at least one unmet check.")
+        return found
+
+
+class Evaluation(BaseModel):
+    """主 claude 對整體成果的評估。"""
+
+    assessment: str
+    improvements: list[str]

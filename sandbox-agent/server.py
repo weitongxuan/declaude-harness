@@ -18,8 +18,13 @@ from fastapi.responses import StreamingResponse
 from pydantic import AfterValidator, Base64Bytes, BaseModel, Field
 
 WORKSPACE = os.environ.get("AGENT_WORKDIR", "/workspace")
-API_VERSION = 2  # 不相容的改動要加一，呼叫端用它判斷映像是否太舊
+API_VERSION = 3  # 不相容的改動要加一，呼叫端用它判斷映像是否太舊
 TIMEOUT = float(os.environ.get("TIMEOUT_SECONDS") or 1800)
+# 執行過程的副產品，不是成果
+IGNORED = {
+    ".git", ".venv", "venv", "node_modules", "__pycache__",
+    ".cache", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".DS_Store",
+}
 
 if not (os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") or os.environ.get("ANTHROPIC_API_KEY")):
     raise SystemExit("缺少 token：請設定 CLAUDE_CODE_OAUTH_TOKEN 或 ANTHROPIC_API_KEY")
@@ -50,7 +55,6 @@ class PromptRequest(BaseRequest):
 
 class TaskRequest(BaseRequest):
     files: dict[RelativePath, Base64Bytes] = Field({}, description="agent 看得到的檔案：路徑 → base64")
-    outputs: list[RelativePath] = Field([], description="做完後要傳回的檔案")
 
 
 class PromptResponse(BaseModel):
@@ -114,7 +118,7 @@ async def task(req: TaskRequest) -> StreamingResponse:
     """在全新的資料夾裡執行，裡面只有 files。
 
     即時回傳 claude 的事件，每行一個 JSON；最後一行是 {"type": "exit", ...}，
-    其中 files 是 outputs 的內容（base64），沒有產生的檔案不會出現。
+    其中 files 是 agent 新增或改過的所有檔案（base64）。
     呼叫端斷線時會中止 agent。
     """
     show(req, list(req.files))
@@ -134,13 +138,32 @@ async def run_task(req: TaskRequest) -> AsyncIterator[bytes]:
             async for chunk in chunks:
                 yield chunk
         end["files"] = {
-            path: base64.b64encode((folder / path).read_bytes()).decode()
-            for path in req.outputs
-            if (folder / path).is_file()
+            path: base64.b64encode(content).decode()
+            for path, content in changed_files(folder, req.files).items()
         }
         yield b"\n" + json.dumps(end).encode() + b"\n"
     finally:
         shutil.rmtree(folder, ignore_errors=True)
+
+
+def changed_files(folder: Path, given: dict[str, bytes]) -> dict[str, bytes]:
+    """agent 新增或改過的檔案；刪掉的不會列出。"""
+    before = {str(PurePosixPath(path)): content for path, content in given.items()}
+    changed = {}
+    for root, dirs, names in os.walk(folder):
+        dirs[:] = [name for name in dirs if name not in IGNORED]
+        for name in names:
+            file = Path(root, name)
+            if name in IGNORED or file.is_symlink() or not file.is_file():
+                continue
+            try:
+                content = file.read_bytes()
+            except OSError:
+                continue
+            path = file.relative_to(folder).as_posix()
+            if before.get(path) != content:
+                changed[path] = content
+    return dict(sorted(changed.items()))
 
 
 async def stream(

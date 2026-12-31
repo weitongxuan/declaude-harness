@@ -21,8 +21,11 @@ result. You have read-only access to the working directory; read every file the 
 touches or relies on before planning, but do not start the work.
 
 Splitting:
-- One task creates or modifies exactly one file, and each file belongs to exactly one \
+- Each task names the one file it must deliver, and each file belongs to exactly one \
 task. Put all changes to a file in its task.
+- An agent may also hand in further files that its own file turns out to need, under names \
+it picks itself; the tasks that depend on it receive them too. Don't rely on this for a \
+file you can already name: give that file its own task.
 - Number tasks 1, 2, 3, ... in execution order. depends_on lists the earlier tasks whose \
 files must be finished first; list only real dependencies.
 - Tasks can only create or modify files. If the work also needs a file deleted or \
@@ -94,8 +97,9 @@ allowed dependencies, code style, naming, error handling, test conventions, and 
 nobody may change. Take them from the project's actual code and the user's instruction, \
 one checkable rule per item, and only rules that apply to every task: no list of the \
 files or pages being made, and nothing that only some tasks need. Don't repeat them \
-in the tasks. The harness already adds: change only the task's file, keep paths relative, \
-report missing information instead of guessing, copy placeholder codes exactly.
+in the tasks. The harness already adds: hand in the task's file plus only the extra files it needs, \
+don't delete or rename anything, keep paths relative, report missing information instead \
+of guessing, copy placeholder codes exactly.
 - integration: how the finished files work together as a whole.
 - open_questions: anything only the user can decide; empty if nothing is unclear. State \
 the assumption the tasks make meanwhile. Don't invent facts to fill gaps.

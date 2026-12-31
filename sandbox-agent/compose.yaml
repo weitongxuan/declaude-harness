@@ -1,0 +1,17 @@
+services:
+  agent:
+    image: sandbox-agent
+    build: .
+    init: true
+    environment:
+      # 只寫名稱：值取自啟動時的環境變數或 .env，不會寫進映像
+      - CLAUDE_CODE_OAUTH_TOKEN
+      - ANTHROPIC_API_KEY
+      - TIMEOUT_SECONDS
+    ports:
+      # API 沒有驗證，只開放本機連線
+      - "127.0.0.1:${PORT:-8787}:8000"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 4g
+    pids_limit: 512

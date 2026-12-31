@@ -1,0 +1,7 @@
+# 這個資料夾還有其他專案，只收這兩個
+/*
+!/.gitignore
+!/README.md
+!/harness/
+!/sandbox-agent/
+.DS_Store

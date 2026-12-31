@@ -4,8 +4,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
 
-from .claude import ClaudeCLI, ClaudeError
-from .models import Report, Task, TaskResult
+from .claude import ClaudeCLI, ClaudeError, Reply
+from .models import Report, Task, TaskResult, Usage
 from .remote import RemoteClaude
 
 CLOSING = """
@@ -42,19 +42,17 @@ class ClaudeExecutor:
         self, task: Task, brief: str, inputs: list[str], on_progress: Callable[[str], None]
     ) -> TaskResult:
         try:
-            report, denied = self.claude.ask(
-                brief + CLOSING, Report, *self.args, on_progress=on_progress
-            )
+            reply = self.claude.ask(brief + CLOSING, Report, *self.args, on_progress=on_progress)
         except ClaudeError as e:
-            report, denied = Report(ok=False, output=str(e)), e.denied
-        result = TaskResult(ok=report.ok, output=report.output)
+            reply = Reply(Report(ok=False, output=str(e)), e.denied, e.usage)
+        result = TaskResult(ok=reply.value.ok, output=reply.value.output, usage=reply.usage)
         if result.ok:
             try:
                 result.content = (self.cwd / task.file).read_bytes()
             except OSError:
-                result = TaskResult(ok=False, output=f"回報完成，但找不到 {task.file}")
-        if not result.ok and denied:
-            result.output += f"（權限不足被擋下：{', '.join(sorted(set(denied)))}）"
+                result.ok, result.output = False, f"回報完成，但找不到 {task.file}"
+        if not result.ok and reply.denied:
+            result.output += f"（權限不足被擋下：{', '.join(sorted(set(reply.denied)))}）"
         return result
 
 
@@ -72,25 +70,29 @@ class SandboxExecutor:
         try:
             files = {file: (self.cwd / file).read_bytes() for file in inputs}
         except OSError as e:
-            return TaskResult(ok=False, output=f"讀不到要傳給 agent 的檔案：{e}")
+            return TaskResult(ok=False, output=f"讀不到要傳給 agent 的檔案：{e}", usage=Usage())
         try:
-            report, returned = self.claude.run_task(
+            reply, returned = self.claude.run_task(
                 brief + CLOSING, Report, files, [task.file], on_progress
             )
         except ClaudeError as e:
-            return TaskResult(ok=False, output=str(e))
+            return TaskResult(ok=False, output=str(e), usage=e.usage)
         content = returned.get(task.file)
-        if not report.ok:  # 沒做完的成果不寫回專案，只留在結果檔
-            return TaskResult(ok=False, output=report.output, content=content)
+        result = TaskResult(
+            ok=reply.value.ok, output=reply.value.output, content=content, usage=reply.usage
+        )
+        if not result.ok:  # 沒做完的成果不寫回專案，只留在結果檔
+            return result
         if content is None:
-            return TaskResult(ok=False, output=f"回報完成，但沒有傳回 {task.file}")
+            result.ok, result.output = False, f"回報完成，但沒有傳回 {task.file}"
+            return result
         try:
             target = self.cwd / task.file
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
         except OSError as e:
-            return TaskResult(ok=False, output=f"無法寫入 {task.file}：{e}", content=content)
-        return TaskResult(ok=True, output=report.output, content=content)
+            result.ok, result.output = False, f"無法寫入 {task.file}：{e}"
+        return result
 
 
 class BlankExecutor:
@@ -101,4 +103,4 @@ class BlankExecutor:
     def execute(
         self, task: Task, brief: str, inputs: list[str], on_progress: Callable[[str], None]
     ) -> TaskResult:
-        return TaskResult(ok=False, output="離線模式不執行")
+        return TaskResult(ok=False, output="離線模式不執行", usage=Usage())

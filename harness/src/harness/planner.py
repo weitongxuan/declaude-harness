@@ -6,7 +6,7 @@ from collections.abc import Callable
 from typing import Protocol
 
 from .claude import ClaudeCLI, ClaudeError, ignore
-from .models import Plan, Task
+from .models import Plan, Task, Usage
 
 MAX_ATTEMPTS = 3
 TASK_FILE = re.compile(r'"file"\s*:\s*("(?:[^"\\]|\\.)*")')
@@ -118,7 +118,9 @@ leave it: deliver the plan as the structured output."""
 class Planner(Protocol):
     def plan(
         self, instruction: str, previous: Plan | None = None, feedback: str | None = None
-    ) -> Plan: ...
+    ) -> tuple[Plan, Usage | None]:
+        """回傳 plan，以及做出它用掉的 token。"""
+        ...
 
 
 class ClaudePlanner:
@@ -131,20 +133,24 @@ class ClaudePlanner:
 
     def plan(
         self, instruction: str, previous: Plan | None = None, feedback: str | None = None
-    ) -> Plan:
-        plan = self._ask(instruction, previous, feedback)
+    ) -> tuple[Plan, Usage | None]:
+        plan, usage = self._ask(instruction, previous, feedback)
         for _ in range(MAX_ATTEMPTS - 1):
             if not (problems := plan.problems(self.claude.cwd)):
-                return plan
+                return plan, usage
             self.on_progress("plan 不符合規則，重新規劃")
             # 帶著使用者的意見一起重試，避免修格式時把意見弄丟
             fixes = "Fix these problems and keep the rest:\n- " + "\n- ".join(problems)
-            plan = self._ask(instruction, plan, f"{feedback}\n\n{fixes}" if feedback else fixes)
+            feedback_and_fixes = f"{feedback}\n\n{fixes}" if feedback else fixes
+            plan, retry = self._ask(instruction, plan, feedback_and_fixes)
+            usage = Usage.total([usage, retry])
         if problems := plan.problems(self.claude.cwd):
             raise ClaudeError("plan 不符合規則：" + " ".join(problems))
-        return plan
+        return plan, usage
 
-    def _ask(self, instruction: str, previous: Plan | None, feedback: str | None) -> Plan:
+    def _ask(
+        self, instruction: str, previous: Plan | None, feedback: str | None
+    ) -> tuple[Plan, Usage | None]:
         prompt = (
             f"Working directory: {self.claude.cwd}\n\n"
             f"<instruction>\n{instruction}\n</instruction>"
@@ -169,7 +175,7 @@ class ClaudePlanner:
             system += MCP
             tools += ",ToolSearch"  # 用到才載入工具說明；少了它，每次會多出十幾萬 token
             mode = ("--permission-mode", "plan")  # 只放行標示為唯讀的 MCP 工具
-        plan, _ = self.claude.ask(
+        reply = self.claude.ask(
             prompt, Plan,
             "--system-prompt", system,
             "--tools", tools,
@@ -179,7 +185,7 @@ class ClaudePlanner:
             on_partial=on_partial,
             mcp=self.mcp,
         )
-        return plan
+        return reply.value, reply.usage
 
 
 class OfflinePlanner:
@@ -187,7 +193,7 @@ class OfflinePlanner:
 
     def plan(
         self, instruction: str, previous: Plan | None = None, feedback: str | None = None
-    ) -> Plan:
+    ) -> tuple[Plan, Usage | None]:
         def task(id: int, file: str, depends_on: list[int]) -> Task:
             return Task(
                 id=id, title=f"離線範本 {id}", file=file, action="create",
@@ -196,8 +202,9 @@ class OfflinePlanner:
                 connections="（待填）", acceptance=["（待填）"],
             )
 
-        return Plan(
+        plan = Plan(
             goal=instruction, placeholders=[], constitution=["（待填）"],
             integration="（待填）", open_questions=[],
             tasks=[task(1, "example/a.txt", []), task(2, "example/b.txt", [1])],
         )
+        return plan, Usage()

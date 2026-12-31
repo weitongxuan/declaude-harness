@@ -3,7 +3,7 @@
 import re
 from pathlib import Path
 
-from .models import PLACEHOLDER, Placeholder, Plan, Task, TaskResult
+from .models import PLACEHOLDER, Placeholder, Plan, Task, TaskResult, Usage
 
 CONSTITUTION = "00-constitution.md"
 RESULT_DIR = "result"
@@ -15,12 +15,15 @@ def task_filename(task: Task) -> str:
     return f"{task.id:02d}-{slug}.md"
 
 
-def write_plan(plan: Plan, instruction: str, cwd: Path, folder: Path) -> None:
+def write_plan(
+    plan: Plan, instruction: str, cwd: Path, folder: Path, usage: Usage | None
+) -> None:
     folder.mkdir(parents=True)
     for task in plan.tasks:
         (folder / task_filename(task)).write_text(render_task(plan, task), encoding="utf-8")
     (folder / CONSTITUTION).write_text(render_constitution(plan), encoding="utf-8")
-    (folder / "index.md").write_text(render_index(plan, instruction, cwd), encoding="utf-8")
+    index = render_index(plan, instruction, cwd, usage)
+    (folder / "index.md").write_text(index, encoding="utf-8")
 
 
 def read_brief(folder: Path, task: Task) -> str:
@@ -98,6 +101,16 @@ def read_finished(plan: Plan, folder: Path, cwd: Path) -> dict[int, TaskResult]:
     return finished
 
 
+def render_usage(usage: Usage | None) -> str:
+    if usage is None:
+        return "未知（claude 沒有回報）"
+    read = usage.input + usage.cache_read + usage.cache_write
+    return (
+        f"{read + usage.output:,}（輸入 {read:,}，其中快取讀取 {usage.cache_read:,}、"
+        f"快取寫入 {usage.cache_write:,}；輸出 {usage.output:,}）"
+    )
+
+
 def render_content(task: Task, content: bytes | None) -> str:
     """agent 做出來的檔案全文，保持它交回的樣子，代號不換回。"""
     if content is None:
@@ -125,6 +138,7 @@ def write_result(folder: Path, task: Task, agent: str, seconds: float, result: T
 - 檔案：`{task.file}`
 - agent：{agent}
 - 花費時間：{seconds:.0f} 秒
+- 花費 token：{render_usage(result.usage)}
 
 {result.output}
 {render_content(task, result.content)}""",
@@ -206,7 +220,7 @@ def render_task(plan: Plan, task: Task) -> str:
 """
 
 
-def render_index(plan: Plan, instruction: str, cwd: Path) -> str:
+def render_index(plan: Plan, instruction: str, cwd: Path, usage: Usage | None) -> str:
     def cell(text: str) -> str:
         return " ".join(text.split()).replace("|", "\\|")
 
@@ -231,11 +245,14 @@ def render_index(plan: Plan, instruction: str, cwd: Path) -> str:
 |---|---|
 {codes}""" if codes else "無"
     questions = "\n".join(f"- {q}" for q in plan.open_questions) or "無"
+    calls = f"，共呼叫 claude {usage.calls} 次，含重新規劃" if usage and usage.calls > 1 else ""
     quoted = "\n".join(f"> {line}" for line in instruction.splitlines())
     return f"""\
 # {cell(plan.goal)}
 
 專案根目錄：`{cwd}`
+
+規劃花費 token：{render_usage(usage)}{calls}
 
 原始指令：
 

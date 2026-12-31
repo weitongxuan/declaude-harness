@@ -1,8 +1,9 @@
 """Planner、核心流程與 Executor 之間交換的資料。"""
 
 import re
+from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel
 
@@ -157,6 +158,39 @@ class Plan(BaseModel):
         return batches
 
 
+class Usage(BaseModel):
+    """呼叫 claude 用掉的 token。"""
+
+    calls: int = 0
+    input: int = 0  # 沒有用到快取的輸入
+    cache_read: int = 0
+    cache_write: int = 0
+    output: int = 0
+
+    @classmethod
+    def from_reply(cls, reply: dict[str, Any]) -> "Usage | None":
+        """讀 modelUsage 而不是 usage：後者不含 agent 自己派出的 subagent。"""
+        models = reply.get("modelUsage")
+        if models is None:
+            return None
+
+        def count(key: str) -> int:
+            return sum(model.get(key, 0) for model in models.values())
+
+        return cls(
+            calls=1, input=count("inputTokens"), cache_read=count("cacheReadInputTokens"),
+            cache_write=count("cacheCreationInputTokens"), output=count("outputTokens"),
+        )
+
+    @classmethod
+    def total(cls, parts: "Iterable[Usage | None]") -> "Usage | None":
+        """有任何一次不知道，總和就是不知道。"""
+        parts = list(parts)
+        if None in parts:
+            return None
+        return cls(**{name: sum(getattr(p, name) for p in parts) for name in cls.model_fields})
+
+
 class Report(BaseModel):
     """要求 agent 回報的格式。"""
 
@@ -166,3 +200,4 @@ class Report(BaseModel):
 
 class TaskResult(Report):
     content: bytes | None = None  # agent 做出來的檔案；沒有收到就是 None
+    usage: Usage | None = None  # 不知道就是 None，例如 agent 中途被中止

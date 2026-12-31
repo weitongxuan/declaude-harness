@@ -10,7 +10,7 @@ from time import monotonic
 from typing import Literal
 
 from .executor import Executor
-from .models import Plan, Task, TaskResult
+from .models import Plan, Task, TaskResult, Usage
 from .planner import Planner
 from .taskfiles import read_brief, read_finished, restore_files, write_plan, write_result
 
@@ -46,11 +46,12 @@ class Harness:
         on_done: Callable[[Task, TaskResult], None] = lambda task, result: None,
     ) -> Outcome:
         """on_progress 會從不同執行緒呼叫，其他 callback 都在呼叫端的執行緒。"""
-        plan = self.planner.plan(instruction)
-        folder = self._write(plan, instruction)
+        plan, usage = self.planner.plan(instruction)
+        folder = self._write(plan, instruction, usage)
         while (decision := review(plan, folder)).action == "revise":
-            plan = self.planner.plan(instruction, previous=plan, feedback=decision.feedback)
-            folder = self._write(plan, instruction)
+            plan, more = self.planner.plan(instruction, previous=plan, feedback=decision.feedback)
+            usage = Usage.total([usage, more])
+            folder = self._write(plan, instruction, usage)
         if decision.action != "approve":
             return Outcome("cancelled", plan, folder)
         return self.execute(plan, folder, on_start, on_progress, on_done)
@@ -110,8 +111,8 @@ class Harness:
             write_result(folder, task, executor.name, seconds, result)
             on_done(task, result)
 
-    def _write(self, plan: Plan, instruction: str) -> Path:
+    def _write(self, plan: Plan, instruction: str, usage: Usage | None) -> Path:
         """每個版本各寫一個新資料夾，不覆蓋舊版。"""
         folder = self.plans_dir / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-        write_plan(plan, instruction, self.cwd, folder)
+        write_plan(plan, instruction, self.cwd, folder, usage)
         return folder

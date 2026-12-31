@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from http.client import HTTPException, HTTPResponse
 
-from .claude import ClaudeError, EventReader, T, ignore
+from .claude import ClaudeError, EventReader, Reply, T, ignore
 
 API_VERSION = 2  # 要和 sandbox-agent/server.py 相同
 
@@ -40,8 +40,8 @@ class RemoteClaude:
         files: dict[str, bytes],
         outputs: list[str],
         on_progress: Callable[[str], None] = ignore,
-    ) -> tuple[T, dict[str, bytes]]:
-        """agent 只看得到 files；回傳結構化結果和 outputs 的內容。"""
+    ) -> tuple[Reply[T], dict[str, bytes]]:
+        """agent 只看得到 files；回傳它的回覆和 outputs 的內容。"""
         body = {
             "prompt": prompt,
             "json_schema": output.model_json_schema(),
@@ -61,12 +61,12 @@ class RemoteClaude:
                 for line in response:
                     reader.feed(line.decode(errors="replace"))
             except (OSError, HTTPException) as e:
-                raise ClaudeError(f"與 agent {self.url} 的連線中斷：{e}") from e
+                raise ClaudeError(f"與 agent {self.url} 的連線中斷：{e}", usage=reader.usage) from e
         if reader.exit is None:
-            raise ClaudeError(f"與 agent {self.url} 的連線中斷")
-        result, _ = reader.finish(output, reader.exit["code"], reader.exit["error"])
+            raise ClaudeError(f"與 agent {self.url} 的連線中斷", usage=reader.usage)
+        reply = reader.finish(output, reader.exit["code"], reader.exit["error"])
         returned = reader.exit["files"]
-        return result, {p: base64.b64decode(returned[p]) for p in outputs if p in returned}
+        return reply, {p: base64.b64decode(returned[p]) for p in outputs if p in returned}
 
     def check(self) -> None:
         """確認 agent 連得上，而且版本相容。"""

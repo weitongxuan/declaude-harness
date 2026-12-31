@@ -10,10 +10,10 @@ from harness.cli import Console, main
 from harness.claude import ClaudeCLI, ClaudeError
 from harness.core import Decision, Harness
 from harness.executor import ClaudeExecutor, SandboxExecutor
-from harness.models import Placeholder, Plan, Task, TaskResult
+from harness.models import Placeholder, Plan, Task, TaskResult, Usage
 from harness.remote import API_VERSION, RemoteClaude, normalize_url
 from harness.planner import MAX_ATTEMPTS, ClaudePlanner, OfflinePlanner
-from harness.taskfiles import CONSTITUTION, PlanFolderError, read_plan, render_content, task_filename
+from harness.taskfiles import CONSTITUTION, PlanFolderError, read_plan, render_content, render_usage, task_filename
 
 
 def make_task(id, file, depends_on=()):
@@ -49,7 +49,7 @@ class FixedPlanner:
         self.fixed = plan or PLAN
 
     def plan(self, instruction, previous=None, feedback=None):
-        return self.fixed
+        return self.fixed, Usage(calls=1, input=1, cache_read=1000, cache_write=20, output=300)
 
 
 def reviewer(*decisions):
@@ -403,7 +403,7 @@ BAD = make_plan(make_task(1, "a"), make_task(2, "a"))
 def test_planner_is_read_only_and_sends_feedback(fake):
     cli, calls = fake({"structured_output": PLAN.model_dump()})
     planner = ClaudePlanner(cli)
-    assert planner.plan("做事") == PLAN
+    assert planner.plan("做事")[0] == PLAN
     planner.plan("做事", previous=PLAN, feedback="再細一點")
     first, second = calls()
     assert value(first["args"], "--tools") == "Read,Glob,Grep"
@@ -424,7 +424,7 @@ def test_planner_uses_mcp_for_lookups_only(fake):
 
 def test_planner_retries_invalid_plan_and_keeps_user_feedback(fake):
     cli, calls = fake({"structured_output": BAD.model_dump()}, {"structured_output": PLAN.model_dump()})
-    assert ClaudePlanner(cli).plan("x", previous=PLAN, feedback="使用者意見") == PLAN
+    assert ClaudePlanner(cli).plan("x", previous=PLAN, feedback="使用者意見")[0] == PLAN
     retry = calls()[1]["stdin"]
     assert "merge" in retry and "使用者意見" in retry
 
@@ -494,6 +494,64 @@ def test_large_stderr_does_not_block(tmp_path):
         ClaudePlanner(ClaudeCLI(tmp_path, command=str(script))).plan("x" * 1_000_000)
 
 
+# --- 用量 ---
+
+
+def model_usage(n):
+    return {"inputTokens": n, "cacheReadInputTokens": 10 * n, "cacheCreationInputTokens": 100 * n, "outputTokens": 1000 * n}
+
+
+# usage 是主 agent 自己的用量，不含 subagent，所以不能拿來用
+USED = {"usage": {"input_tokens": 7}, "modelUsage": {"a": model_usage(1), "b": model_usage(2)}}
+USAGE = Usage(calls=1, input=3, cache_read=30, cache_write=300, output=3000)
+
+
+def test_index_shows_planning_usage_including_revisions(tmp_path):
+    out = harness(tmp_path, FixedPlanner()).run(
+        "x", reviewer(Decision("revise", "改"), Decision("cancel"))
+    )
+    first, second = [
+        (f / "index.md").read_text(encoding="utf-8") for f in sorted((tmp_path / "plans").iterdir())
+    ]
+    assert "規劃花費 token：1,321（輸入 1,021，其中快取讀取 1,000、快取寫入 20；輸出 300）\n" in first
+    assert "規劃花費 token：2,642（" in second and "共呼叫 claude 2 次" in second
+    assert read_plan(out.folder)[0].tasks
+
+
+def test_planner_counts_retries(fake):
+    good, bad = ({"structured_output": p.model_dump(), **USED} for p in (PLAN, BAD))
+    cli, _ = fake(bad, good)
+    assert ClaudePlanner(cli).plan("x")[1] == Usage(
+        calls=2, input=6, cache_read=60, cache_write=600, output=6000
+    )
+    cli, _ = fake({"structured_output": PLAN.model_dump()})
+    assert ClaudePlanner(cli).plan("x")[1] is None
+
+
+@pytest.mark.parametrize("reply,usage", [
+    ({**OK, **USED}, USAGE),
+    ({"is_error": True, "result": "超過上限", **USED}, USAGE),  # 失敗也花了 token
+    (OK, None),
+])
+def test_task_usage(fake, agent, tmp_path, reply, usage):
+    cli, _ = fake(reply)
+    (tmp_path / "a.py").touch()
+    assert ClaudeExecutor(cli, tmp_path).execute(PLAN.tasks[0], "", [], print).usage == usage
+    remote, _ = agent(replies(reply, **{"a.py": b"x"}))
+    assert SandboxExecutor(remote, tmp_path).execute(PLAN.tasks[0], "", [], print).usage == usage
+
+
+def test_result_file_shows_usage(tmp_path):
+    class Counting(RecordingExecutor):
+        def execute(self, task, *args):
+            return TaskResult(ok=True, output="", usage=USAGE if task.id == 1 else None)
+
+    out = harness(tmp_path, FixedPlanner(), Counting()).run("x", reviewer(Decision("approve")))
+    first, second = [(out.folder / f"result/0{n}.md").read_text(encoding="utf-8") for n in (1, 2)]
+    assert f"- 花費 token：{render_usage(USAGE)}\n" in first and "3,333（輸入 333" in first
+    assert "- 花費 token：未知" in second
+
+
 # --- 即時進度 ---
 
 
@@ -527,7 +585,7 @@ def test_planning_progress(fake, tmp_path):
         {"type": "result", "structured_output": PLAN.model_dump()},
     ])
     seen = []
-    assert ClaudePlanner(cli, seen.append).plan("x") == PLAN
+    assert ClaudePlanner(cli, seen.append).plan("x")[0] == PLAN
     assert seen == [
         "啟動 claude", "思考中", "讀取 src/a.py",
         "尋找工具 notion", "使用 Notion 的 notion-fetch", "整理結果",

@@ -7,9 +7,11 @@ import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Generic, TypeVar
 
 from pydantic import BaseModel, ValidationError
+
+from .models import Usage
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -23,9 +25,19 @@ def without_global_claude_md() -> str:
 class ClaudeError(Exception):
     """claude 沒有跑起來，或沒有回傳可用的結果。"""
 
-    def __init__(self, message: str, denied: list[str] | None = None):
+    def __init__(
+        self, message: str, denied: list[str] | None = None, usage: Usage | None = None
+    ):
         super().__init__(message)
         self.denied = denied or []
+        self.usage = usage
+
+
+@dataclass
+class Reply(Generic[T]):
+    value: T
+    denied: list[str]  # 被權限擋下的工具
+    usage: Usage | None
 
 
 def ignore(message: str) -> None:
@@ -43,6 +55,10 @@ class EventReader:
         self.stray = ""  # 不是 JSON 的輸出，通常是錯誤訊息
         self._cwd = ""
         self._partial: str | None = None
+
+    @property
+    def usage(self) -> Usage | None:
+        return Usage.from_reply(self.reply) if self.reply else None
 
     def feed(self, line: str) -> None:
         if not line.strip():
@@ -78,18 +94,18 @@ class EventReader:
             self._partial += event["delta"].get("partial_json", "")
             self.on_partial(self._partial)
 
-    def finish(self, output: type[T], code: int | None, error: str) -> tuple[T, list[str]]:
-        """回傳結構化結果，以及被權限擋下的工具。"""
+    def finish(self, output: type[T], code: int | None, error: str) -> Reply[T]:
         if self.reply is None:
             raise ClaudeError(f"claude 結束碼 {code}：{(error or self.stray).strip()[-1000:]}")
         denied = [d.get("tool_name", "?") for d in self.reply.get("permission_denials", [])]
         if code != 0 or self.reply.get("is_error"):
             reason = self.reply.get("result") or self.reply.get("errors") or self.reply.get("subtype")
-            raise ClaudeError(f"claude 回報錯誤：{reason}", denied)
+            raise ClaudeError(f"claude 回報錯誤：{reason}", denied, self.usage)
         try:
-            return output.model_validate(self.reply.get("structured_output")), denied
+            value = output.model_validate(self.reply.get("structured_output"))
         except ValidationError as e:
-            raise ClaudeError(f"claude 回傳的格式不符：{e}", denied) from e
+            raise ClaudeError(f"claude 回傳的格式不符：{e}", denied, self.usage) from e
+        return Reply(value, denied, self.usage)
 
 
 @dataclass
@@ -109,10 +125,8 @@ class ClaudeCLI:
         mcp: bool = False,
         on_progress: Callable[[str], None] = ignore,
         on_partial: Callable[[str], None] = ignore,
-    ) -> tuple[T, list[str]]:
-        """回傳結構化結果和被權限擋下的工具。
-
-        on_progress 收到「正在做什麼」的簡短說明；on_partial 收到目前為止已產生的
+    ) -> Reply[T]:
+        """on_progress 收到「正在做什麼」的簡短說明；on_partial 收到目前為止已產生的
         結構化輸出（還不完整的 JSON 文字）。mcp 決定要不要載入使用者設定的 MCP 工具。
         """
         cmd = [
